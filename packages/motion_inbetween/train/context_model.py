@@ -156,6 +156,18 @@ def set_placeholder_root_pos(x, seq_slice, midway_targets, p_slice):
     return x
 
 
+def get_root_cond(positions, start_idx=0, end_idx=-1):
+    # positions: (batch, seq, joint, 3)
+    root_pos = positions[:, :, 0, :]  # (batch, seq, 3)
+    seq_len = root_pos.shape[1]
+
+    start_pos = root_pos[:, start_idx:start_idx + 1, :].expand(-1, seq_len, -1)
+    end_pos = root_pos[:, end_idx:end_idx + 1, :].expand(-1, seq_len, -1)
+
+    # (batch, seq, 9): start_pos (3) + end_pos (3) + pełna trajektoria root_pos (3)
+    return torch.cat([start_pos, end_pos, root_pos], dim=-1)
+
+
 def train(config):
     indices = config["indices"]
     info_interval = config["visdom"]["interval"]
@@ -177,6 +189,7 @@ def train(config):
     vis, info_idx = train_utils.init_visdom(config)
 
     # initialize model
+    # W config["model"] zwiększ d_encoder_in o 9 (start_pos + end_pos + root_pos)
     model = ContextTransformer(config["model"]).to(device)
 
     # initialize optimizer
@@ -191,6 +204,8 @@ def train(config):
 
     # training stats
     mean, std = get_train_stats_torch(config, dtype, device)
+    root_cond_mean = torch.zeros(9, dtype=dtype, device=device)
+    root_cond_std = torch.ones(9, dtype=dtype, device=device)
 
     window_len = config["datasets"]["train"]["window"]
     context_len = config["train"]["context_len"]
@@ -244,12 +259,15 @@ def train(config):
             x_gt = get_model_input(positions, rotations)
             x_gt_zscore = (x_gt - mean) / std
 
+            # pełna trasa roota + pozycja startowa + pozycja końcowa
+            root_cond = get_root_cond(positions, start_idx=0, end_idx=-1)
+            root_cond_zscore = (root_cond - root_cond_mean) / root_cond_std
+
             x = torch.cat([
                 x_gt_zscore * data_mask,
-                data_mask.expand(*x_gt_zscore.shape[:-1], data_mask.shape[-1])
+                data_mask.expand(*x_gt_zscore.shape[:-1], data_mask.shape[-1]),
+                root_cond_zscore
             ], dim=-1)
-
-            x = set_placeholder_root_pos(x, seq_slice, midway_targets, p_slice)
 
             # calculate model output y
             optimizer.zero_grad()
@@ -260,6 +278,9 @@ def train(config):
             y[..., seq_slice, :] = model_out[..., seq_slice, :]
 
             y = y * std + mean
+
+            # utrzymujemy znaną trajektorię roota dla wygenerowanego odcinka
+            y[..., seq_slice, p_slice] = positions[..., seq_slice, 0, :]
 
             pos_new = train_utils.get_new_positions(positions, y, indices)
             rot_new = train_utils.get_new_rotations(y, indices)
@@ -372,7 +393,8 @@ def train(config):
 
 
 def eval_on_dataset(config, data_loader, model, trans_len,
-                    debug=False, post_process=True):
+                    debug=False, post_process=True,
+                    root_cond_mean=None, root_cond_std=None):
     device = data_loader.dataset.device
     dtype = data_loader.dataset.dtype
 
@@ -386,9 +408,19 @@ def eval_on_dataset(config, data_loader, model, trans_len,
     mean_rmi, std_rmi = rmi.get_rmi_benchmark_stats_torch(
         config, dtype, device)
 
+    if root_cond_mean is None:
+        root_cond_mean = torch.zeros(9, dtype=dtype, device=device)
+    else:
+        root_cond_mean = root_cond_mean.to(device=device, dtype=dtype)
+
+    if root_cond_std is None:
+        root_cond_std = torch.ones(9, dtype=dtype, device=device)
+    else:
+        root_cond_std = root_cond_std.to(device=device, dtype=dtype)
+
     # attention mask
     atten_mask = get_attention_mask(
-        window_len, context_len, target_idx, device)
+        window_len, context_len, target_len if False else target_idx, device)
 
     data_indexes = []
     gpos_loss = []
@@ -412,7 +444,8 @@ def eval_on_dataset(config, data_loader, model, trans_len,
 
         pos_new, rot_new = evaluate(
             model, positions, rotations, seq_slice,
-            indices, mean, std, atten_mask, post_process)
+            indices, mean, std, atten_mask, post_process,
+            root_cond_mean=root_cond_mean, root_cond_std=root_cond_std)
 
         (gpos_batch_loss, gquat_batch_loss,
          npss_batch_loss, npss_batch_weights) = \
@@ -454,31 +487,25 @@ def eval_on_dataset(config, data_loader, model, trans_len,
 
 def evaluate(model, positions, rotations, seq_slice, indices,
              mean, std, atten_mask, post_process=True,
-             midway_targets=()):
+             midway_targets=(), root_cond_mean=None, root_cond_std=None):
     """
     Generate transition animation.
-
     positions and rotation should already been preprocessed using
     motion_inbetween.data.utils.to_start_centered_data().
-
     positions, shape: (batch, seq, joint, 3) and
     rotations, shape: (batch, seq, joint, 3, 3)
     is a mixture of ground truth and placeholder data.
-
     There are two constraint mode:
     1) fully constrained: at constrained midway target frames, input values of
         all joints should be the same as output values.
     2) partially constrained: only selected joints' input value are kept in
         output (e.g. only constrain root joint).
-
     At context frames, target frame and midway target frames, ground truth
     data should be provided (in partially constrained mode, only provide ground
     truth value of constrained dimensions).
-
     The placeholder values:
     - for positions: set to zero
     - for rotations: set to identity matrix
-
     Args:
         model (nn.Module): context model
         positions (tensor): (batch, seq, joint, 3)
@@ -492,7 +519,6 @@ def evaluate(model, positions, rotations, seq_slice, indices,
             Defaults to True.
         midway_targets (list of int): list of midway targets (constrained
             frames indexes).
-
     Returns:
         tensor, tensor: new positions, new rotations with predicted animation
         with same shape as input.
@@ -502,6 +528,16 @@ def evaluate(model, positions, rotations, seq_slice, indices,
     window_len = positions.shape[-3]
     context_len = seq_slice.start
     target_idx = seq_slice.stop
+
+    if root_cond_mean is None:
+        root_cond_mean = torch.zeros(9, dtype=dtype, device=device)
+    else:
+        root_cond_mean = root_cond_mean.to(device=device, dtype=dtype)
+
+    if root_cond_std is None:
+        root_cond_std = torch.ones(9, dtype=dtype, device=device)
+    else:
+        root_cond_std = root_cond_std.to(device=device, dtype=dtype)
 
     # If current context model is not trained with constrants,
     # ignore midway_targets.
@@ -527,6 +563,10 @@ def evaluate(model, positions, rotations, seq_slice, indices,
         # zscore
         x_zscore = (x_orig - mean) / std
 
+        # pełna trasa roota + pozycja startowa + pozycja końcowa
+        root_cond = get_root_cond(positions, start_idx=0, end_idx=-1)
+        root_cond_zscore = (root_cond - root_cond_mean) / root_cond_std
+
         # data mask (seq, 1)
         data_mask = get_data_mask(
             window_len, model.d_mask, model.constrained_slices, context_len,
@@ -537,11 +577,9 @@ def evaluate(model, positions, rotations, seq_slice, indices,
 
         x = torch.cat([
             x_zscore * data_mask,
-            data_mask.expand(*x_zscore.shape[:-1], data_mask.shape[-1])
+            data_mask.expand(*x_zscore.shape[:-1], data_mask.shape[-1]),
+            root_cond_zscore
         ], dim=-1)
-
-        p_slice = slice(indices["p_start_idx"], indices["p_end_idx"])
-        x = set_placeholder_root_pos(x, seq_slice, midway_targets, p_slice)
 
         # calculate model output y
         model_out = model(x, keyframe_pos_idx, mask=atten_mask)
@@ -553,6 +591,10 @@ def evaluate(model, positions, rotations, seq_slice, indices,
 
         # reverse zscore
         y = y * std + mean
+
+        # utrzymujemy znaną trajektorię roota dla wygenerowanego odcinka
+        p_slice = slice(indices["p_start_idx"], indices["p_end_idx"])
+        y[..., seq_slice, p_slice] = positions[..., seq_slice, 0, :]
 
         # new pos and rot
         pos_new = train_utils.get_new_positions(
