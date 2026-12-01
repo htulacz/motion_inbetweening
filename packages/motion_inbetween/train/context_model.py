@@ -189,7 +189,6 @@ def train(config):
     vis, info_idx = train_utils.init_visdom(config)
 
     # initialize model
-    # W config["model"] zwiększ d_encoder_in o 9 (start_pos + end_pos + root_pos)
     model = ContextTransformer(config["model"]).to(device)
 
     # initialize optimizer
